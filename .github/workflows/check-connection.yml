@@ -1,0 +1,112 @@
+# Bước 5.2: kiểm tra toàn bộ cấu hình AWS (làm tay trên Console) + kết nối Databricks, TỪ PHÍA GITHUB.
+# Mỗi step tương ứng với một mục trong Bước 4. Step nào đỏ -> xem lại đúng mục đó.
+# Không thay đổi gì trên Databricks; chỉ ghi 1 file nhỏ healthcheck/<env>.txt vào bucket artifacts.
+name: Check connection
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [staging, prod]
+        default: staging
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: "0. GitHub variables đã khai báo đủ (Bước 5.1)"
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          DATABRICKS_SECRET_NAME: ${{ vars.DATABRICKS_SECRET_NAME }}
+          LANDING_BUCKET: ${{ vars.LANDING_BUCKET }}
+          ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+          SERVING_BUCKET: ${{ vars.SERVING_BUCKET }}
+        run: |
+          missing=0
+          for v in AWS_REGION AWS_DEPLOY_ROLE_ARN DATABRICKS_SECRET_NAME LANDING_BUCKET ARTIFACTS_BUCKET SERVING_BUCKET; do
+            if [ -z "${!v}" ]; then echo "::error::Thiếu variable $v"; missing=1; else echo "OK  $v = ${!v}"; fi
+          done
+          exit $missing
+
+      - name: "1. Assume IAM role qua OIDC (Bước 4.4 + 4.6)"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: "2. Danh tính AWS"
+        run: aws sts get-caller-identity --query Arn --output text
+
+      - name: "3. Đọc được 3 bucket (Bước 4.2)"
+        run: |
+          for b in "${{ vars.LANDING_BUCKET }}" "${{ vars.ARTIFACTS_BUCKET }}" "${{ vars.SERVING_BUCKET }}"; do
+            aws s3api list-objects-v2 --bucket "$b" --max-keys 1 >/dev/null \
+              && echo "OK  list s3://$b" || { echo "::error::Không list được s3://$b (sai tên bucket / thiếu quyền ListBucket)"; exit 1; }
+          done
+
+      - name: "4. Thư mục orders/dev|staging|prod trong landing (Bước 4.3)"
+        run: |
+          for e in dev staging prod; do
+            if aws s3api head-object --bucket "${{ vars.LANDING_BUCKET }}" --key "orders/$e/" >/dev/null 2>&1; then
+              echo "OK  orders/$e/"
+            else
+              echo "::warning::Chưa thấy folder orders/$e/ (không bắt buộc, nhưng nên tạo để dễ thao tác)"
+            fi
+          done
+
+      - name: "5. Ghi + đọc file vào artifacts (quyền PutObject/GetObject)"
+        run: |
+          echo "ok $(date -u +%FT%TZ)" > hc.txt
+          aws s3 cp hc.txt "s3://${{ vars.ARTIFACTS_BUCKET }}/healthcheck/${{ inputs.environment }}.txt"
+          aws s3 cp "s3://${{ vars.ARTIFACTS_BUCKET }}/healthcheck/${{ inputs.environment }}.txt" -
+
+      - name: "6. Đọc secret Databricks (Bước 4.5)"
+        run: |
+          SECRET=$(aws secretsmanager get-secret-value --secret-id "${{ vars.DATABRICKS_SECRET_NAME }}" \
+            --query SecretString --output text)
+          HOST=$(echo "$SECRET" | jq -r '.host // empty')
+          TOKEN=$(echo "$SECRET" | jq -r '.token // empty')
+          [ -n "$TOKEN" ] && echo "::add-mask::$TOKEN"
+          [ -z "$HOST" ]  && { echo "::error::Secret thiếu key 'host' (phân biệt hoa/thường)"; exit 1; }
+          [ -z "$TOKEN" ] && { echo "::error::Secret thiếu key 'token'"; exit 1; }
+          case "$HOST" in https://*) ;; *) echo "::error::host phải bắt đầu bằng https://"; exit 1;; esac
+          case "$HOST" in */) echo "::error::host không được có dấu / ở cuối"; exit 1;; esac
+          echo "OK  host = $HOST"
+          echo "DATABRICKS_HOST=$HOST" >> "$GITHUB_ENV"
+          echo "DATABRICKS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: "7. Token Databricks hợp lệ (Bước 1.3)"
+        run: |
+          CODE=$(curl -s -o me.json -w '%{http_code}' -H "Authorization: Bearer $DATABRICKS_TOKEN" \
+            "$DATABRICKS_HOST/api/2.0/preview/scim/v2/Me")
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Databricks trả về HTTP $CODE (token sai / hết hạn / thiếu scope)"; cat me.json; exit 1
+          fi
+          echo "OK  Databricks user: $(jq -r .userName me.json)"
+
+      - name: "8. Landing volume tồn tại (Bước 1.2)"
+        run: |
+          CODE=$(curl -s -o vol.json -w '%{http_code}' -H "Authorization: Bearer $DATABRICKS_TOKEN" \
+            "$DATABRICKS_HOST/api/2.1/unity-catalog/volumes/workspace.retail_landing.orders_raw")
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Không thấy volume workspace.retail_landing.orders_raw (HTTP $CODE). Chạy scripts/setup_landing.sql"; exit 1
+          fi
+          echo "OK  volume $(jq -r .full_name vol.json) ($(jq -r .volume_type vol.json))"
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: "9. Host trong databricks.yml khớp với secret (Bước 2.2)"
+        run: |
+          YML_HOST=$(grep -E '^\s*host:' databricks.yml | head -1 | awk '{print $2}' | sed 's:/*$::')
+          echo "databricks.yml host = $YML_HOST"
+          echo "secret host         = $DATABRICKS_HOST"
+          [ "$YML_HOST" = "$DATABRICKS_HOST" ] || { echo "::error::Hai giá trị host phải giống hệt nhau"; exit 1; }
+          echo "### ✅ Tất cả kiểm tra đều PASS (${{ inputs.environment }})" >> "$GITHUB_STEP_SUMMARY"

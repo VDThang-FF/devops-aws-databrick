@@ -1,0 +1,117 @@
+# CD:  push main      -> STAGING: deploy + integration test (S3 -> Databricks -> S3)
+#      push tag v*.*.* -> PROD: kiểm tra cổng + deploy + lưu release lên S3
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      test_data:
+        description: "Dữ liệu cho integration test staging"
+        type: choice
+        options: [good, bad]
+        default: good
+
+# Free Edition: 1 pipeline active mỗi loại -> xếp hàng mọi workflow chạm tới Databricks
+concurrency:
+  group: databricks-free-edition
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # ===================================================================== STAGING
+  staging:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-env
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          secret-name: ${{ vars.DATABRICKS_SECRET_NAME }}
+
+      - name: Unit tests
+        run: pytest -q
+
+      - name: Deploy bundle -> staging
+        run: |
+          databricks bundle validate -t staging
+          databricks bundle deploy -t staging
+
+      - name: Upload test data to S3 (giả lập hệ thống nguồn)
+        run: |
+          DATA="${{ inputs.test_data || 'good' }}"
+          FILE=tests/data/orders_sample.csv
+          [ "$DATA" = "bad" ] && FILE=tests/data/orders_bad.csv
+          KEY="orders/staging/run_${{ github.run_id }}_${DATA}.csv"
+          aws s3 cp "$FILE" "s3://${{ vars.LANDING_BUCKET }}/$KEY"
+          echo "Uploaded $FILE -> s3://<landing>/$KEY"
+
+      - name: Sync S3 -> Databricks volume
+        run: python scripts/sync_s3_to_volume.py --bucket "${{ vars.LANDING_BUCKET }}" --env staging
+
+      - name: Integration test - run job (pipeline + quality gate)
+        run: databricks bundle run orders_job -t staging
+
+      - name: Export Gold -> S3 serving
+        run: python scripts/export_gold_to_s3.py --bucket "${{ vars.SERVING_BUCKET }}" --env staging
+
+      - name: Mark commit as passed staging
+        run: |
+          echo "{\"commit\":\"${{ github.sha }}\",\"run_id\":\"${{ github.run_id }}\",\"result\":\"PASS\"}" > staging.json
+          aws s3 cp staging.json "s3://${{ vars.ARTIFACTS_BUCKET }}/staging-passed/${{ github.sha }}.json"
+          echo "### ✅ Staging passed for \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ===================================================================== PROD
+  prod:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # cần lịch sử để kiểm tra tag có nằm trên main không
+      - uses: ./.github/actions/setup-env
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          secret-name: ${{ vars.DATABRICKS_SECRET_NAME }}
+
+      - name: "Gate 1 - tag must be on main"
+        run: |
+          git merge-base --is-ancestor "${{ github.sha }}" origin/main \
+            || { echo "::error::Tag ${{ github.ref_name }} không nằm trên nhánh main"; exit 1; }
+
+      - name: "Gate 2 - commit must have passed staging"
+        run: |
+          aws s3api head-object --bucket "${{ vars.ARTIFACTS_BUCKET }}" \
+            --key "staging-passed/${{ github.sha }}.json" >/dev/null \
+            || { echo "::error::Commit ${{ github.sha }} chưa PASS staging. Merge vào main và chờ CD staging xanh trước khi tag."; exit 1; }
+
+      - name: "Gate 3 - unit tests"
+        run: pytest -q
+
+      - name: Deploy bundle -> prod
+        run: |
+          databricks bundle validate -t prod
+          databricks bundle deploy -t prod
+
+      - name: Ensure prod landing folder exists
+        run: databricks fs mkdir dbfs:/Volumes/workspace/retail_landing/orders_raw/prod
+
+      - name: Archive release to S3
+        run: |
+          TAG="${{ github.ref_name }}"
+          databricks bundle summary -t prod -o json > bundle-summary.json
+          echo "{\"tag\":\"$TAG\",\"commit\":\"${{ github.sha }}\",\"actor\":\"${{ github.actor }}\",\"run_id\":\"${{ github.run_id }}\"}" > release.json
+          aws s3 cp dist/ "s3://${{ vars.ARTIFACTS_BUCKET }}/releases/$TAG/dist/" --recursive
+          aws s3 cp bundle-summary.json "s3://${{ vars.ARTIFACTS_BUCKET }}/releases/$TAG/bundle-summary.json"
+          aws s3 cp release.json "s3://${{ vars.ARTIFACTS_BUCKET }}/releases/$TAG/release.json"
+          echo "### 🚀 Released $TAG to prod" >> "$GITHUB_STEP_SUMMARY"

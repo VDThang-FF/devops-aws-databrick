@@ -1,0 +1,55 @@
+# Composite action dùng chung cho mọi job cần AWS + Databricks:
+#   1. Python + thư viện
+#   2. AWS credentials tạm thời qua OIDC (không có access key)
+#   3. Đọc Databricks host + token từ AWS Secrets Manager -> biến môi trường (token bị mask trong log)
+#   4. Cài Databricks CLI và kiểm tra đăng nhập
+name: Setup environment
+description: Python, AWS OIDC credentials, Databricks auth from AWS Secrets Manager, Databricks CLI
+inputs:
+  role-to-assume:
+    description: IAM role ARN (vars.AWS_DEPLOY_ROLE_ARN)
+    required: true
+  aws-region:
+    description: AWS region (vars.AWS_REGION)
+    required: true
+  secret-name:
+    description: Secrets Manager secret name (vars.DATABRICKS_SECRET_NAME)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install Python dependencies
+      shell: bash
+      run: pip install -q -r requirements-dev.txt -r requirements-ci.txt
+
+    - name: AWS credentials via OIDC
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ inputs.role-to-assume }}
+        aws-region: ${{ inputs.aws-region }}
+        mask-aws-account-id: true
+
+    - name: Load Databricks credentials from AWS Secrets Manager
+      shell: bash
+      run: |
+        SECRET=$(aws secretsmanager get-secret-value --secret-id "${{ inputs.secret-name }}" \
+          --query SecretString --output text)
+        HOST=$(echo "$SECRET" | jq -r .host)
+        TOKEN=$(echo "$SECRET" | jq -r .token)
+        echo "::add-mask::$TOKEN"
+        {
+          echo "DATABRICKS_HOST=$HOST"
+          echo "DATABRICKS_TOKEN=$TOKEN"
+          echo "DATABRICKS_AUTH_TYPE=pat"
+        } >> "$GITHUB_ENV"
+
+    - uses: databricks/setup-cli@main
+
+    - name: Verify Databricks login
+      shell: bash
+      run: |
+        databricks current-user me --output json | jq -r '"Logged in to Databricks as: " + .userName'

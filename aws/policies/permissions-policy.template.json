@@ -1,0 +1,45 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadDatabricksSecret",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:retail-devops/databricks-*"
+    },
+    {
+      "Sid": "ListProjectBuckets",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::retail-devops-landing-<ACCOUNT_ID>",
+        "arn:aws:s3:::retail-devops-artifacts-<ACCOUNT_ID>",
+        "arn:aws:s3:::retail-devops-serving-<ACCOUNT_ID>"
+      ]
+    },
+    {
+      "Sid": "LandingReadWrite",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::retail-devops-landing-<ACCOUNT_ID>/orders/*"
+    },
+    {
+      "Sid": "LandingDeleteStagingOnly",
+      "Effect": "Allow",
+      "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::retail-devops-landing-<ACCOUNT_ID>/orders/staging/*"
+    },
+    {
+      "Sid": "ArtifactsReadWrite",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::retail-devops-artifacts-<ACCOUNT_ID>/*"
+    },
+    {
+      "Sid": "ServingReadWrite",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::retail-devops-serving-<ACCOUNT_ID>/*"
+    }
+  ]
+}

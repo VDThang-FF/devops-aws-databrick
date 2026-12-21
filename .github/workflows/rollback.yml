@@ -1,0 +1,41 @@
+# Rollback prod: deploy lại một tag đã từng release
+name: Rollback prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag cần deploy lại, vd v1.0.0"
+        required: true
+
+concurrency:
+  group: databricks-free-edition
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: ./.github/actions/setup-env
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          secret-name: ${{ vars.DATABRICKS_SECRET_NAME }}
+      - name: Tag must be a previous release
+        run: |
+          aws s3api head-object --bucket "${{ vars.ARTIFACTS_BUCKET }}" \
+            --key "releases/${{ inputs.tag }}/release.json" >/dev/null \
+            || { echo "::error::${{ inputs.tag }} chưa từng được release lên prod"; exit 1; }
+      - name: Redeploy
+        run: |
+          databricks bundle validate -t prod
+          databricks bundle deploy -t prod
+          echo "### ↩️ Rolled back prod to ${{ inputs.tag }}" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,42 @@
+# Reset staging về trạng thái sạch: xoá bundle staging (pipeline + bảng + schema)
+# và xoá file *_bad.csv trên S3 + volume. Dùng sau demo "dữ liệu xấu".
+name: Reset staging
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: databricks-free-edition
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-env
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          secret-name: ${{ vars.DATABRICKS_SECRET_NAME }}
+      - name: Destroy staging bundle
+        run: databricks bundle destroy -t staging --auto-approve
+      - name: Remove bad files from S3
+        run: aws s3 rm "s3://${{ vars.LANDING_BUCKET }}/orders/staging/" --recursive --exclude "*" --include "*_bad.csv"
+      - name: Remove bad files from volume
+        run: |
+          python - <<'PY'
+          from databricks.sdk import WorkspaceClient
+          w = WorkspaceClient()
+          root = "/Volumes/workspace/retail_landing/orders_raw/staging"
+          for f in w.files.list_directory_contents(root):
+              if f.path.endswith("_bad.csv"):
+                  w.files.delete(f.path)
+                  print("deleted", f.path)
+          PY
+      - run: echo "### 🧹 Staging reset. Chạy lại workflow CD (Run workflow) để deploy lại." >> "$GITHUB_STEP_SUMMARY"
