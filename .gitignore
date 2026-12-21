@@ -1,10 +1,37 @@
-.databricks/
-dist/
-build/
-*.egg-info/
+# Python
 __pycache__/
-.pytest_cache/
+*.pyc
 .venv/
-.coverage
-unit-tests.xml
-aws/policies/out/
+venv/
+.env
+.env.*
+
+# AWS credentials
+.aws/
+credentials
+
+# Databricks
+.databrickscfg
+.databricks/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Certificates and private keys
+*.pem
+*.key
+
+# Windows
+Thumbs.db
+Desktop.ini
